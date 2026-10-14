@@ -1,0 +1,243 @@
+{
+  "name": "SRE Diagnostico",
+  "nodes": [
+    {
+      "id": "16cc036c-e4a8-5d7b-ace0-7c1aa0901fa8",
+      "name": "AlertaPrometheus",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "prometheus-alert",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "notes": "Publicar el flujo para registrar /webhook/prometheus-alert. Se autentica antes de invocar Kagent.",
+      "notesInFlow": true
+    },
+    {
+      "id": "68aed3fe-1d5e-527e-8d5d-a2d4e5d4cc6b",
+      "name": "ValidarAlerta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst input = $input.first().json;\nconst expected = 'Bearer ' + ($env.ALERT_WEBHOOK_TOKEN || '');\nconst received = input.headers?.authorization || '';\nconst eq = (a,b) => { const x=Buffer.from(a), y=Buffer.from(b); return x.length===y.length && crypto.timingSafeEqual(x,y); };\nif (!$env.ALERT_WEBHOOK_TOKEN || !eq(received, expected)) return [{json:{accepted:false,code:401}}];\nconst body = input.body;\nif (!body || !Array.isArray(body.alerts)) return [{json:{accepted:false,code:400}}];\nconst allowed = ['HighLatencyP99','HighErrorRate','BackendDown'];\nconst alerts = body.alerts.filter(a => a.status==='firing' && a.labels?.namespace==='default' && a.labels?.deployment==='backend' && allowed.includes(a.labels.alertname)).slice(0,10).map(a=>({name:a.labels.alertname,namespace:'default',deployment:'backend',fingerprint:String(a.fingerprint||'').slice(0,128),startsAt:a.startsAt}));\nreturn [{json:{accepted:true,code:202,alerts}}];"
+      },
+      "notes": "",
+      "notesInFlow": false
+    },
+    {
+      "id": "cd509bf0-4b86-5f34-9a3d-42559f9ac76b",
+      "name": "AcusarAlerta",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {accepted: $json.accepted} }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      },
+      "notes": "",
+      "notesInFlow": false
+    },
+    {
+      "id": "22526fbf-119c-58ea-91cf-799c792e430c",
+      "name": "PrepararIncidente",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const v = $('ValidarAlerta').first().json;\nif (!v.accepted || !v.alerts?.length) return [];\nconst crypto=require('crypto');\nconst incident = {namespace:'default',deployment:'backend',alerts:v.alerts};\nconst key=crypto.createHash('sha256').update(JSON.stringify(incident)).digest('hex');\nconst state=$getWorkflowStaticData('global');\nstate.sent ||= {};\nfor (const [k,v] of Object.entries(state.sent)) if (Date.now()-v>1800000) delete state.sent[k];\nif (state.sent[key]) return [];\nreturn [{json:{incident,key,rpc:{jsonrpc:'2.0',id:crypto.randomUUID(),method:'message/send',params:{message:{kind:'message',role:'user',messageId:crypto.randomUUID(),parts:[{kind:'text',text:'DIAGNOSTICO. Solo lectura. Analiza este incidente y propone un cambio mínimo. Datos: '+JSON.stringify(incident)}]},configuration:{blocking:true,acceptedOutputModes:['text/plain']}}}}}];"
+      },
+      "notes": "",
+      "notesInFlow": false
+    },
+    {
+      "id": "a28a9fca-c915-5567-ab64-030837a213f7",
+      "name": "DiagnosticarA2A",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://kagent-controller:8083/api/a2a/default/sre-agent/",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.rpc) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "notes": "",
+      "notesInFlow": false
+    },
+    {
+      "id": "39d931c7-d893-58bb-9a63-f99fe0898ab1",
+      "name": "PrepararSlack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const r=$input.first().json;\nif (r.error) throw new Error('Kagent devolvió error JSON-RPC');\nconst result=r.result;\nif (result?.kind==='task' && result.status?.state!=='completed') throw new Error('Tarea A2A no completada; consultar tasks/get con su id. No hay diagnóstico final.');\n// Ruta solicitada; soporte adicional de respuestas A2A de tipo Message.\nconst text=result?.artifacts?.[0]?.parts?.[0]?.text ?? result?.parts?.find(p=>p.kind==='text')?.text;\nif (typeof text!=='string' || !text.trim()) throw new Error('Respuesta A2A sin texto');\n// JSON.stringify evita romper el JSON de Slack con saltos, comillas o barras del LLM.\nconst serializedAgentText=JSON.stringify(text);\nconst source=$('PrepararIncidente').first().json;\nconst crypto=require('crypto');\nif (!$env.SLACK_SIGNING_SECRET || !$env.SLACK_CHANNEL_ID) throw new Error('Configurar integraciones Slack');\n// El botón transporta una referencia firmada, nunca comandos para ejecutar.\nconst ticket={v:1,key:source.key,exp:Date.now()+15*60*1000,incident:{namespace:'default',deployment:'backend',alerts:source.incident.alerts.map(a=>a.name)}};\nconst encoded=Buffer.from(JSON.stringify(ticket)).toString('base64url');\nconst sig=crypto.createHmac('sha256',$env.SLACK_SIGNING_SECRET).update(encoded).digest('hex');\nconst safe = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\nconst message=safe(JSON.parse(serializedAgentText)).slice(0,2800);\nreturn [{json:{key:source.key,slackBody:{channel:$env.SLACK_CHANNEL_ID,text:'Diagnóstico SRE: '+message,unfurl_links:false,unfurl_media:false,attachments:[{color:'warning',blocks:[{type:'section',text:{type:'plain_text',text:'Diagnóstico SRE · backend/default'}},{type:'section',text:{type:'plain_text',text:message}},{type:'actions',elements:[{type:'button',action_id:'sre_remediate',text:{type:'plain_text',text:'Remediar'},style:'primary',value:encoded+'.'+sig}]}]}]}}}];"
+      },
+      "notes": "Serializa result.artifacts[0].parts[0].text con JSON.stringify(). El botón caduca en 15 min.",
+      "notesInFlow": true
+    },
+    {
+      "id": "97f34348-d6ad-5c86-8f04-afe4f9a937ee",
+      "name": "EnviarSlack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.slackBody) }}",
+        "options": {
+          "timeout": 15000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ \"Bearer \" + $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        }
+      },
+      "notes": "",
+      "notesInFlow": false
+    },
+    {
+      "id": "20424f91-ad3b-54fd-bf2e-dc72aa5e2d7a",
+      "name": "ConfirmarEnvio",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "jsCode": "if (!$json.ok) throw new Error('Slack: '+($json.error||'fallo de envío'));\n$getWorkflowStaticData('global').sent[$('PrepararSlack').first().json.key]=Date.now();\nreturn [{json:{ok:true,ts:$json.ts}}];"
+      },
+      "notes": "",
+      "notesInFlow": false
+    }
+  ],
+  "connections": {
+    "AlertaPrometheus": {
+      "main": [
+        [
+          {
+            "node": "ValidarAlerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ValidarAlerta": {
+      "main": [
+        [
+          {
+            "node": "AcusarAlerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AcusarAlerta": {
+      "main": [
+        [
+          {
+            "node": "PrepararIncidente",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PrepararIncidente": {
+      "main": [
+        [
+          {
+            "node": "DiagnosticarA2A",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DiagnosticarA2A": {
+      "main": [
+        [
+          {
+            "node": "PrepararSlack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PrepararSlack": {
+      "main": [
+        [
+          {
+            "node": "EnviarSlack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "EnviarSlack": {
+      "main": [
+        [
+          {
+            "node": "ConfirmarEnvio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "executionTimeout": 300,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {},
+  "tags": []
+}

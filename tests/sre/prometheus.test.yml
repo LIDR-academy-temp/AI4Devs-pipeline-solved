@@ -1,0 +1,59 @@
+# Copiar junto a alerts.yml extraído del ConfigMap; promtool test rules este archivo.
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - name: latencia-sostenida-y-errores
+    interval: 15s
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{job="backend",le="0.5"}'
+        values: '0+0x16'
+      - series: 'http_request_duration_seconds_bucket{job="backend",le="1"}'
+        values: '0+100x16'
+      - series: 'http_request_duration_seconds_bucket{job="backend",le="+Inf"}'
+        values: '0+100x16'
+      - series: 'http_requests_total{job="backend",status_code="200"}'
+        values: '0+90x16'
+      - series: 'http_requests_total{job="backend",status_code="500"}'
+        values: '0+10x16'
+      - series: 'up{job="backend",instance="backend:8080",namespace="default",deployment="backend"}'
+        values: '1+0x16'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: HighLatencyP99
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: HighErrorRate
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: HighLatencyP99
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: default, deployment: backend}
+            exp_annotations:
+              summary: P99 del backend superior a 500 ms
+              description: P99=0.995 segundos durante al menos 1 minuto.
+      - eval_time: 2m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: default, deployment: backend}
+            exp_annotations:
+              summary: Más del 5% de respuestas 5xx en backend
+  - name: sin-trafico-no-es-error
+    interval: 15s
+    input_series:
+      - series: 'http_requests_total{job="backend",status_code="200"}'
+        values: '0+0x16'
+      - series: 'http_requests_total{job="backend",status_code="500"}'
+        values: '0+0x16'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: HighErrorRate
+        exp_alerts: []
+  - name: solo-exitos-no-es-error
+    interval: 15s
+    input_series:
+      - series: 'http_requests_total{job="backend",status_code="200"}'
+        values: '0+100x16'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: HighErrorRate
+        exp_alerts: []

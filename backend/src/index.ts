@@ -6,6 +6,7 @@ import candidateRoutes from './routes/candidateRoutes';
 import positionRoutes from './routes/positionRoutes';
 import { uploadFile } from './application/services/fileUploadService';
 import cors from 'cors';
+import { metricsRegistry, observeRequest } from './metrics';
 
 // Extender la interfaz Request para incluir prisma
 declare global {
@@ -21,6 +22,16 @@ const prisma = new PrismaClient();
 
 export const app = express();
 export default app;
+
+app.use(observeRequest);
+app.get('/metrics', async (_req, res, next) => {
+  try {
+    res.set('Content-Type', metricsRegistry.contentType);
+    res.end(await metricsRegistry.metrics());
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Middleware para parsear JSON. Asegúrate de que esto esté antes de tus rutas.
 app.use(express.json());
@@ -65,4 +76,3 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 app.listen(port, () => {
   console.log(`Server is running at http://yourip:${port}`);
 });
-

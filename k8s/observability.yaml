@@ -1,0 +1,231 @@
+# 1. Laboratorio local: datos de Prometheus/Alertmanager/Grafana efímeros.
+# En producción: PVC, imágenes por digest, TLS y credenciales externas.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: default
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+    rule_files:
+      - /etc/prometheus/alerts.yml
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ['alertmanager:9093']
+    scrape_configs:
+      - job_name: backend
+        metrics_path: /metrics
+        static_configs:
+          - targets: ['backend:8080']
+            labels:
+              namespace: default
+              deployment: backend
+  alerts.yml: |
+    groups:
+      - name: backend-sre
+        rules:
+          - alert: HighLatencyP99
+            expr: histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{job="backend"}[2m]))) > 0.5
+            for: 1m
+            labels:
+              severity: warning
+              namespace: default
+              deployment: backend
+            annotations:
+              summary: 'P99 del backend superior a 500 ms'
+              description: 'P99={{ $value }} segundos durante al menos 1 minuto.'
+          - alert: HighErrorRate
+            # Errores = respuestas 5xx. El guard evita división por cero/sin tráfico.
+            expr: |
+              ((sum(rate(http_requests_total{job="backend",status_code=~"5.."}[2m])) or vector(0))
+              / sum(rate(http_requests_total{job="backend"}[2m]))) > 0.05
+              and sum(rate(http_requests_total{job="backend"}[2m])) > 0
+            for: 30s
+            labels:
+              severity: critical
+              namespace: default
+              deployment: backend
+            annotations:
+              summary: 'Más del 5% de respuestas 5xx en backend'
+          - alert: BackendDown
+            # Scale=0 o ImagePullBackOff no producen histogramas ni necesariamente reinicios.
+            expr: up{job="backend"} == 0
+            for: 30s
+            labels:
+              severity: critical
+              namespace: default
+              deployment: backend
+            annotations:
+              summary: 'Backend no disponible para scraping'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: prometheus}
+  template:
+    metadata:
+      labels: {app: prometheus}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534}
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.2.1
+          args: ['--config.file=/etc/prometheus/prometheus.yml', '--storage.tsdb.path=/prometheus', '--storage.tsdb.retention.time=2d']
+          ports: [{containerPort: 9090, name: http}]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: '1', memory: 512Mi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {httpGet: {path: /-/ready, port: http}}
+          livenessProbe: {httpGet: {path: /-/healthy, port: http}, initialDelaySeconds: 30}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - name: config
+          configMap: {name: prometheus-config}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: default}
+spec:
+  type: ClusterIP
+  selector: {app: prometheus}
+  ports: [{name: http, port: 9090, targetPort: http}]
+---
+# Prometheus entrega a Alertmanager; este agrupa y reintenta el webhook de n8n.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: alertmanager-config, namespace: default}
+data:
+  alertmanager.yml: |
+    route:
+      receiver: n8n
+      group_by: ['alertname', 'namespace', 'deployment']
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 30m
+    receivers:
+      - name: n8n
+        webhook_configs:
+          - url: http://n8n:5678/webhook/prometheus-alert
+            send_resolved: true
+            max_alerts: 10
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/webhook-secret/ALERT_WEBHOOK_TOKEN
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: alertmanager, namespace: default}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: alertmanager}
+  template:
+    metadata:
+      labels: {app: alertmanager}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534}
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.28.1
+          args: ['--config.file=/etc/alertmanager/alertmanager.yml', '--storage.path=/alertmanager', '--cluster.listen-address=']
+          ports: [{containerPort: 9093, name: http}]
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          readinessProbe: {httpGet: {path: /-/ready, port: http}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/alertmanager, readOnly: true}
+            - {name: auth, mountPath: /etc/webhook-secret, readOnly: true}
+            - {name: data, mountPath: /alertmanager}
+      volumes:
+        - name: config
+          configMap: {name: alertmanager-config}
+        - name: auth
+          secret: {secretName: sre-integrations, items: [{key: ALERT_WEBHOOK_TOKEN, path: ALERT_WEBHOOK_TOKEN}]}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: alertmanager, namespace: default}
+spec:
+  type: ClusterIP
+  selector: {app: alertmanager}
+  ports: [{name: http, port: 9093, targetPort: http}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: grafana-datasources, namespace: default}
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+        editable: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grafana, namespace: default}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: grafana}
+  template:
+    metadata:
+      labels: {app: grafana}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 472, runAsGroup: 472, fsGroup: 472}
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.6.0
+          ports: [{containerPort: 3000, name: http}]
+          env:
+            - {name: GF_SECURITY_ADMIN_USER, value: admin}
+            # Valor solicitado, exclusivamente para laboratorio sin exposición pública.
+            - {name: GF_SECURITY_ADMIN_PASSWORD, value: admin}
+            - {name: GF_USERS_ALLOW_SIGN_UP, value: 'false'}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          readinessProbe: {httpGet: {path: /api/health, port: http}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: datasources, mountPath: /etc/grafana/provisioning/datasources, readOnly: true}
+            - {name: data, mountPath: /var/lib/grafana}
+      volumes:
+        - name: datasources
+          configMap: {name: grafana-datasources}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: default}
+spec:
+  type: ClusterIP
+  selector: {app: grafana}
+  ports: [{name: http, port: 3000, targetPort: http}]

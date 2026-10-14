@@ -22,7 +22,10 @@ spec:
             - containerPort: 8080
           env:
             - name: DATABASE_URL
-              value: "postgresql://LTIdbUser:D1ymf8wyQEGthFR1E9xhCq@db:5432/LTIdb"
+              valueFrom:
+                secretKeyRef:
+                  name: app-db-credentials
+                  key: DATABASE_URL
             - name: PORT
               value: "8080"
 ---
@@ -32,7 +35,12 @@ metadata:
   name: backend
 spec:
   ports:
-    - port: 3010
+    - name: http-legacy
+      port: 3010
+      targetPort: 8080
+    # Endpoint solicitado por Prometheus; conserva el acceso local existente.
+    - name: http-metrics
+      port: 8080
       targetPort: 8080
   selector:
     app: backend

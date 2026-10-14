@@ -1,0 +1,14 @@
+# 2. Aplicar antes del Agent. Requiere CRD kagent.dev/v1alpha2 (Kagent 0.6.21 local).
+# Crear openai-secret fuera de Git; contiene OPENAI_API_KEY, en default.
+# OJO: este nombre ya es compartido por otros agentes del Helm local.
+# Al aplicar, todos sus consumidores adoptarán el modelo y Secret indicados.
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: default-model-config
+  namespace: default
+spec:
+  provider: OpenAI
+  model: gpt-4o-mini
+  apiKeySecret: openai-secret
+  apiKeySecretKey: OPENAI_API_KEY

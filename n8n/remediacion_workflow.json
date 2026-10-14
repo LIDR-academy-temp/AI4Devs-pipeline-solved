@@ -1,0 +1,192 @@
+{
+  "name": "SRE Remediacion",
+  "nodes": [
+    {
+      "id": "1dabca82-a808-5a45-b5f1-213ca5eac32b",
+      "name": "InteractividadSlack",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "slack-interactivity",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true,
+          "responseCode": 200
+        }
+      },
+      "notes": "ACK inmediato (<3s). Validar firma antes de cualquier acción. Publicar solo esta ruta vía HTTPS; nunca exponer el editor.",
+      "notesInFlow": true
+    },
+    {
+      "id": "fa8a49d6-ea0f-5a1c-989b-bad12f8d9f49",
+      "name": "ValidarSlack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const crypto=require('crypto');\nconst input=$input.first();\n// Webhook Raw Body conserva los bytes exactos en binary.data (no reserializar body).\nconst raw=await this.helpers.getBinaryDataBuffer(0,'data');\nconst headers=input.json.headers||{};\nconst ts=String(headers['x-slack-request-timestamp']||'');\nconst signature=String(headers['x-slack-signature']||'');\nconst secret=$env.SLACK_SIGNING_SECRET;\nconst eq=(a,b)=>{const x=Buffer.from(a),y=Buffer.from(b);return x.length===y.length&&crypto.timingSafeEqual(x,y);};\nif (!secret || !/^\\d+$/.test(ts) || Math.abs(Date.now()/1000-Number(ts))>300) throw new Error('Solicitud Slack expirada o sin configurar');\nconst expected='v0='+crypto.createHmac('sha256',secret).update('v0:'+ts+':').update(raw).digest('hex');\nif (!eq(signature,expected)) throw new Error('Firma Slack inválida');\nconst form=raw.toString('utf8');\nconst pair=form.split('&').find(p=>p.startsWith('payload='));\nif (!pair) throw new Error('Falta payload Slack');\nconst p=JSON.parse(decodeURIComponent(pair.slice(8).replace(/\\+/g,' ')));\nconst users=($env.SLACK_ALLOWED_USER_IDS||'').split(',').map(s=>s.trim()).filter(Boolean);\nif (p.type!=='block_actions' || p.team?.id!==$env.SLACK_TEAM_ID || p.channel?.id!==$env.SLACK_CHANNEL_ID || !users.includes(p.user?.id)) throw new Error('Usuario, equipo o canal no autorizado');\nconst action=p.actions?.[0];\nif(action?.action_id!=='sre_remediate') throw new Error('Acción no permitida');\nconst [encoded,sig]=String(action.value||'').split('.');\nif(!encoded || !sig || !eq(sig,crypto.createHmac('sha256',secret).update(encoded).digest('hex'))) throw new Error('Ticket alterado');\nconst ticket=JSON.parse(Buffer.from(encoded,'base64url').toString('utf8'));\nif(ticket.v!==1 || !Number.isFinite(ticket.exp) || ticket.exp<Date.now() || ticket.exp>Date.now()+900000 || ticket.incident?.namespace!=='default' || ticket.incident?.deployment!=='backend') throw new Error('Ticket expirado o fuera de alcance');\nconst state=$getWorkflowStaticData('global'); state.used||={};\nfor(const [k,v] of Object.entries(state.used)) if(v<Date.now()) delete state.used[k];\nif(state.used[ticket.key]) return [];\nstate.used[ticket.key]=ticket.exp;\nconst messageTs=p.container?.message_ts||p.message?.ts;\nif(!/^\\d+\\.\\d+$/.test(messageTs||'')) throw new Error('Mensaje Slack inválido');\nreturn [{json:{channel:p.channel.id,ts:messageTs,rpc:{jsonrpc:'2.0',id:crypto.randomUUID(),method:'message/send',params:{message:{kind:'message',role:'user',messageId:crypto.randomUUID(),parts:[{kind:'text',text:'REMEDIACION_APROBADA. Revalida el estado actual, ejecuta como máximo un parche mínimo dentro de tu política y verifica el resultado. Solicitante Slack: '+p.user.id+'. Incidente: '+JSON.stringify(ticket.incident)}]},configuration:{blocking:true,acceptedOutputModes:['text/plain']}}}}}];"
+      },
+      "notes": "HMAC SHA256 sobre bytes originales, ventana de 5 min, allowlist y botón firmado con TTL. Dedupe local: no garantiza exactly-once ante caídas.",
+      "notesInFlow": true
+    },
+    {
+      "id": "d5b5b412-1f32-5773-b183-fbf0ade0bcd1",
+      "name": "RemediarA2A",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://kagent-controller:8083/api/a2a/default/sre-agent/",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.rpc) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "notes": "",
+      "notesInFlow": false,
+      "onError": "continueRegularOutput",
+      "retryOnFail": false
+    },
+    {
+      "id": "f41c37b0-34ec-5e6b-bba0-f7e8e17796d3",
+      "name": "EvaluarResultado",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const r=$input.first().json;\nconst ref=$('ValidarSlack').first().json;\nconst result=r.result;\nlet text=result?.artifacts?.[0]?.parts?.[0]?.text ?? result?.parts?.find(p=>p.kind==='text')?.text;\nlet report;\ntry { report=JSON.parse(text); } catch (_) { report=null; }\nconst completed=!!result && (result.kind==='message' || result.status?.state==='completed');\nconst resolved=!r.error && completed && report?.status==='resolved' && report?.verified===true && Array.isArray(report.evidence) && report.evidence.length>0;\nconst failed=!!r.error || result?.status?.state==='failed' || report?.status==='failed';\nif(typeof text!=='string') text='Kagent no devolvió una salida final verificable. Revisar ejecución y estado real del backend; no reintentar cambios automáticamente.';\nconst title=resolved?'Resuelto · verificado por SRE Agent':failed?'Falló la remediación':'Pendiente de verificación';\nreturn [{json:{slackBody:{channel:ref.channel,ts:ref.ts,text:title,blocks:[],attachments:[{color:resolved?'good':failed?'danger':'warning',blocks:[{type:'section',text:{type:'plain_text',text:title}},{type:'section',text:{type:'plain_text',text:text.slice(0,2800)}}]}]}}}];"
+      },
+      "notes": "Solo verde si tarea completada + status=resolved + verified=true + evidencias. Timeout, error o salida libre nunca son éxito.",
+      "notesInFlow": true
+    },
+    {
+      "id": "74f71a14-ee85-5253-954d-e6535efa647a",
+      "name": "ActualizarSlack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.update",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.slackBody) }}",
+        "options": {
+          "timeout": 15000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ \"Bearer \" + $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        }
+      },
+      "notes": "",
+      "notesInFlow": false
+    },
+    {
+      "id": "67bbca2c-67e2-51ee-9889-c5e894b7abce",
+      "name": "ConfirmarActualizacion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "jsCode": "if (!$json.ok) throw new Error('Slack: '+($json.error||'fallo al actualizar'));\nreturn [{json:{ok:true}}];"
+      },
+      "notes": "",
+      "notesInFlow": false
+    }
+  ],
+  "connections": {
+    "InteractividadSlack": {
+      "main": [
+        [
+          {
+            "node": "ValidarSlack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ValidarSlack": {
+      "main": [
+        [
+          {
+            "node": "RemediarA2A",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "RemediarA2A": {
+      "main": [
+        [
+          {
+            "node": "EvaluarResultado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "EvaluarResultado": {
+      "main": [
+        [
+          {
+            "node": "ActualizarSlack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ActualizarSlack": {
+      "main": [
+        [
+          {
+            "node": "ConfirmarActualizacion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "executionTimeout": 300,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {},
+  "tags": []
+}

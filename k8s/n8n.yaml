@@ -1,0 +1,113 @@
+# 3. Perfil de laboratorio: cluster-admin solicitado, no apropiado para producción.
+# Los flujos suministrados llaman A2A, no ejecutan shell proveniente de Slack/LLM.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: n8n-pvc, namespace: default}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: n8n-sa, namespace: default}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: n8n-sa-admin-binding}
+subjects:
+  - {kind: ServiceAccount, name: n8n-sa, namespace: default}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: n8n, namespace: default}
+spec:
+  replicas: 1
+  # SQLite y PVC RWO: evitar dos escritores durante una actualización.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: n8n}
+  template:
+    metadata:
+      labels: {app: n8n}
+    spec:
+      serviceAccountName: n8n-sa
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      # La descarga vive en un initContainer: no presupone curl/sh en n8n:latest.
+      initContainers:
+        - name: install-kubectl
+          image: curlimages/curl:8.12.1
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              case "$(uname -m)" in
+                x86_64) arch=amd64 ;;
+                aarch64|arm64) arch=arm64 ;;
+                *) echo 'Arquitectura no soportada' >&2; exit 1 ;;
+              esac
+              base="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}"
+              curl -fsSL --retry 3 "$base/kubectl" -o /tools/kubectl
+              curl -fsSL --retry 3 "$base/kubectl.sha256" -o /tools/kubectl.sha256
+              cd /tools
+              echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c -
+              chmod 0755 kubectl
+          env:
+            # Descarga dinámica, versión fijada al minor del Kind local (1.34).
+            - {name: KUBECTL_VERSION, value: v1.34.0}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tools, mountPath: /tools}]
+      containers:
+        - name: n8n
+          image: docker.n8n.io/n8nio/n8n:latest
+          imagePullPolicy: Always
+          ports: [{name: http, containerPort: 5678}]
+          envFrom:
+            # Ver docs/auto-remediacion.md. No incluir valores reales en Git.
+            - secretRef: {name: sre-integrations}
+          env:
+            - {name: PATH, value: '/opt/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}
+            - {name: N8N_PORT, value: '5678'}
+            # Compatibilidad con la petición: estas dos variables fueron retiradas en 1.0.
+            # No desactivan el login de latest. Crear el usuario propietario en la UI.
+            - {name: N8N_BASIC_AUTH_ACTIVE, value: 'false'}
+            - {name: N8N_USER_MANAGEMENT_DISABLED, value: 'true'}
+            - {name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS, value: 'true'}
+            - {name: N8N_DIAGNOSTICS_ENABLED, value: 'false'}
+            - {name: N8N_PERSONALIZATION_ENABLED, value: 'false'}
+            # Los nodos Code validan HMAC y leen variables de integración.
+            # Solo administradores de confianza deben poder editar workflows.
+            - {name: NODE_FUNCTION_ALLOW_BUILTIN, value: crypto}
+            - {name: N8N_BLOCK_ENV_ACCESS_IN_NODE, value: 'false'}
+            - {name: N8N_RUNNERS_ENABLED, value: 'true'}
+            - {name: N8N_RUNNERS_MODE, value: internal}
+            - {name: N8N_CONCURRENCY_PRODUCTION_LIMIT, value: '1'}
+            - {name: EXECUTIONS_DATA_PRUNE, value: 'true'}
+            - {name: EXECUTIONS_DATA_MAX_AGE, value: '24'}
+            - {name: EXECUTIONS_DATA_SAVE_ON_SUCCESS, value: none}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: '1', memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          startupProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /healthz/readiness, port: http}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 30}
+          volumeMounts:
+            - {name: data, mountPath: /home/node/.n8n}
+            - {name: tools, mountPath: /opt/tools, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: n8n-pvc}
+        - name: tools
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: n8n, namespace: default}
+spec:
+  type: ClusterIP
+  selector: {app: n8n}
+  ports: [{name: http, port: 5678, targetPort: http}]
